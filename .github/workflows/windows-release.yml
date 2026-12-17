@@ -1,0 +1,145 @@
+name: Windows release
+
+# 推送 tag 时自动构建并发布 Windows 版本(x64 / x86 分别打包)。
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-2022
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            msystem: MINGW64
+            toolchain: mingw-w64-x86_64-toolchain
+          - arch: x86
+            msystem: MINGW32
+            toolchain: mingw-w64-i686-toolchain
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            base-devel
+            dos2unix
+            git
+            make
+            patch
+            perl
+            unzip
+            wget
+            zip
+            ${{ matrix.toolchain }}
+
+      - name: Create source bundle
+        run: bash util/mirror-tarballs
+
+      - name: Build OpenResty
+        run: |
+          uname -a
+          cd "openresty-$(./util/ver)"
+          bash ./util/build-win32.sh
+          ./nginx.exe -V 2>&1
+
+      - name: Package
+        run: |
+          set -euo pipefail
+
+          version=$(./util/ver)
+          target=$(gcc -dumpmachine)
+          case "$target" in
+              x86_64-*) label=win64 ;;
+              i686-*)   label=win32 ;;
+              *) echo "unsupported target: $target" >&2; exit 1 ;;
+          esac
+
+          cd "openresty-$version"
+          name="openresty-$version-$label"
+          rm -rf "$name"
+          mkdir "$name"
+
+          for item in resty restydoc restydoc-index nginx.exe luajit.exe lua51.dll \
+                      lua include lualib html conf logs pod COPYRIGHT; do
+              if [ -e "$item" ]; then
+                  cp -r "$item" "$name/"
+              fi
+          done
+
+          if [ -f README-windows.txt ]; then
+              cp README-windows.txt "$name/README.txt"
+          fi
+
+          # 仅在二进制确实依赖时才附带 MinGW 运行时库
+          mingw_bin=$(dirname "$(command -v gcc)")
+          for bin in nginx.exe luajit.exe lua51.dll; do
+              if [ ! -f "$name/$bin" ]; then
+                  continue
+              fi
+              for dll in libgcc_s_seh-1.dll libgcc_s_dw2-1.dll libwinpthread-1.dll; do
+                  if objdump -p "$name/$bin" | grep -q "DLL Name: $dll"; then
+                      cp "$mingw_bin/$dll" "$name/"
+                  fi
+              done
+          done
+
+          ( cd "$name" && ./nginx.exe -v 2>&1 )
+
+          mkdir -p ../dist
+          zip -qr "../dist/$name.zip" "$name"
+          ls -lh "../dist/$name.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openresty-windows-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh dist
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
